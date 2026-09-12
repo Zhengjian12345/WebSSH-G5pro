@@ -35,6 +35,9 @@ const (
 	mihomoInstallMmShURL    = mihomoDataBaseURL + "mm.sh"
 	mihomoDefaultDir        = "/data/kano_plugins/mihomo"
 	mihomoConnTimeout       = 3 * time.Second
+	mihomoProxyProbeTimeout = 4 * time.Second
+	mihomoProxyCacheTTL     = 60 * time.Second
+	mihomoProxyMissCacheTTL = 15 * time.Second
 )
 
 var mihomoProxies = []string{
@@ -145,6 +148,10 @@ func isMihomoInstallBusy() bool {
 // ─────────────────────────── HTTP 工具 ───────────────────────────
 
 func mihomoHTTPClient() *http.Client {
+	return mihomoHTTPClientWithProxy("")
+}
+
+func mihomoHTTPClientWithProxy(proxyURL string) *http.Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.DialContext = (&net.Dialer{
 		Timeout:   mihomoConnTimeout,
@@ -152,7 +159,167 @@ func mihomoHTTPClient() *http.Client {
 	}).DialContext
 	transport.TLSHandshakeTimeout = mihomoConnTimeout
 	transport.ResponseHeaderTimeout = 10 * time.Second
+	if proxyURL != "" {
+		if parsed, err := url.Parse(proxyURL); err == nil {
+			transport.Proxy = http.ProxyURL(parsed)
+		}
+	}
 	return &http.Client{Transport: transport}
+}
+
+type mihomoHTTPProxyCandidate struct {
+	URL    string
+	Source string
+}
+
+var (
+	mihomoHTTPProxyCacheMu sync.Mutex
+	mihomoHTTPProxyCache   struct {
+		url       string
+		found     bool
+		expiresAt time.Time
+	}
+)
+
+// DetectMihomoHTTPProxy returns a local mihomo HTTP/mixed proxy URL when it can
+// fetch probeURL successfully through that proxy. SOCKS-only ports are skipped
+// because this project uses Go's standard net/http transport.
+func DetectMihomoHTTPProxy(probeURL string) (string, bool) {
+	probeURL = strings.TrimSpace(probeURL)
+	if probeURL == "" {
+		return "", false
+	}
+
+	mihomoHTTPProxyCacheMu.Lock()
+	if time.Now().Before(mihomoHTTPProxyCache.expiresAt) {
+		u := mihomoHTTPProxyCache.url
+		found := mihomoHTTPProxyCache.found
+		mihomoHTTPProxyCacheMu.Unlock()
+		return u, found
+	}
+	mihomoHTTPProxyCacheMu.Unlock()
+
+	for _, candidate := range mihomoHTTPProxyCandidates(getMihomoDir()) {
+		if probeMihomoHTTPProxy(candidate.URL, probeURL) {
+			slog.Info("[mihomo] 使用本机代理下载", "proxy", candidate.URL, "source", candidate.Source)
+			mihomoHTTPProxyCacheMu.Lock()
+			mihomoHTTPProxyCache.url = candidate.URL
+			mihomoHTTPProxyCache.found = true
+			mihomoHTTPProxyCache.expiresAt = time.Now().Add(mihomoProxyCacheTTL)
+			mihomoHTTPProxyCacheMu.Unlock()
+			return candidate.URL, true
+		}
+	}
+	mihomoHTTPProxyCacheMu.Lock()
+	mihomoHTTPProxyCache.url = ""
+	mihomoHTTPProxyCache.found = false
+	mihomoHTTPProxyCache.expiresAt = time.Now().Add(mihomoProxyMissCacheTTL)
+	mihomoHTTPProxyCacheMu.Unlock()
+	return "", false
+}
+
+func mihomoHTTPProxyCandidates(dir string) []mihomoHTTPProxyCandidate {
+	configPorts := parseMihomoHTTPProxyPorts(filepath.Join(dir, "config.yaml"))
+	seen := make(map[int]struct{}, len(configPorts)+2)
+	candidates := make([]mihomoHTTPProxyCandidate, 0, len(configPorts)+2)
+	add := func(port int, source string) {
+		if port <= 0 || port > 65535 {
+			return
+		}
+		if _, ok := seen[port]; ok {
+			return
+		}
+		seen[port] = struct{}{}
+		candidates = append(candidates, mihomoHTTPProxyCandidate{
+			URL:    fmt.Sprintf("http://127.0.0.1:%d", port),
+			Source: source,
+		})
+	}
+	for _, p := range configPorts {
+		add(p.port, p.source)
+	}
+	add(7890, "default")
+	add(7891, "default")
+	return candidates
+}
+
+func parseMihomoHTTPProxyPorts(configPath string) []struct {
+	port   int
+	source string
+} {
+	data, err := os.ReadFile(configPath)
+	if err != nil {
+		return nil
+	}
+	var ports []struct {
+		port   int
+		source string
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		trim := stripMihomoInlineComment(strings.TrimSpace(line))
+		if trim == "" {
+			continue
+		}
+		for _, key := range []string{"mixed-port", "port"} {
+			prefix := key + ":"
+			if !strings.HasPrefix(trim, prefix) {
+				continue
+			}
+			raw := strings.Trim(strings.TrimSpace(strings.TrimPrefix(trim, prefix)), `"'`)
+			port, err := strconv.Atoi(raw)
+			if err == nil {
+				ports = append(ports, struct {
+					port   int
+					source string
+				}{port: port, source: key})
+			}
+		}
+	}
+	return ports
+}
+
+func stripMihomoInlineComment(s string) string {
+	inSingle := false
+	inDouble := false
+	for i, r := range s {
+		switch r {
+		case '\'':
+			if !inDouble {
+				inSingle = !inSingle
+			}
+		case '"':
+			if !inSingle {
+				inDouble = !inDouble
+			}
+		case '#':
+			if !inSingle && !inDouble {
+				return strings.TrimSpace(s[:i])
+			}
+		}
+	}
+	return strings.TrimSpace(s)
+}
+
+func probeMihomoHTTPProxy(proxyURL string, probeURL string) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), mihomoProxyProbeTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, probeURL, nil)
+	if err != nil {
+		return false
+	}
+	req.Header.Set("Range", "bytes=0-1023")
+	req.Header.Set("User-Agent", "WebSSH-G5pro-Mihomo-Proxy-Probe")
+	client := mihomoHTTPClientWithProxy(proxyURL)
+	resp, err := client.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
+		return false
+	}
+	n, err := io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
+	return n > 0 && err == nil
 }
 
 func buildMihomoTryURLs(originalURL string, proxies []string) []string {

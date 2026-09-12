@@ -96,6 +96,8 @@
             :class="{ active: mmStatus.running }"
             @click="openMmDialog"
           >
+            <span class="mm-connectivity-dot" :class="mmConnectivity"
+              role="status" :aria-label="mmConnectivityLabel" :title="mmConnectivityLabel"></span>
             <span class="quick-action-icon">MH</span>
             <span class="quick-action-copy">
               <span class="quick-action-title">Mihomo</span>
@@ -5356,6 +5358,63 @@ function oneClickDebug() {
     })
 }
 
+// Probe only while this homepage is visible; cancel stale requests on leave.
+const mmConnectivity = ref<'unknown' | 'online' | 'offline'>('unknown')
+const mmConnectivityLabel = computed(() => ({
+  unknown: '代理连通性：未检测',
+  online: '代理连通性：Google 可达',
+  offline: '代理连通性：连续两次检测失败（单次超时 3 秒）',
+})[mmConnectivity.value])
+let mmConnectivityTimer: ReturnType<typeof setInterval> | null = null
+let mmConnectivityRequest: AbortController | null = null
+let mmConnectivityFailures = 0
+
+async function probeMmConnectivity() {
+  if (mmConnectivityRequest || document.hidden || !mmEntryUnlocked.value) return
+  const controller = new AbortController()
+  mmConnectivityRequest = controller
+  try {
+    const res = await axios.get('/api/mihomo/connectivity', {
+      signal: controller.signal, timeout: 4000,
+    })
+    if (!controller.signal.aborted) {
+      if (res.data.code !== 0 || typeof res.data.data?.reachable !== 'boolean') {
+        mmConnectivityFailures = 0
+        mmConnectivity.value = 'unknown'
+      } else if (res.data.data.reachable) {
+        mmConnectivityFailures = 0
+        mmConnectivity.value = 'online'
+      } else {
+        mmConnectivityFailures = Math.min(mmConnectivityFailures + 1, 2)
+        if (mmConnectivityFailures >= 2) mmConnectivity.value = 'offline'
+      }
+    }
+  } catch {
+    if (!controller.signal.aborted) {
+      mmConnectivityFailures = 0
+      mmConnectivity.value = 'unknown'
+    }
+  } finally {
+    if (mmConnectivityRequest === controller) mmConnectivityRequest = null
+  }
+}
+
+function stopMmConnectivity() {
+  if (mmConnectivityTimer) clearInterval(mmConnectivityTimer)
+  mmConnectivityTimer = null
+  mmConnectivityRequest?.abort()
+  mmConnectivityRequest = null
+  mmConnectivityFailures = 0
+  mmConnectivity.value = 'unknown'
+}
+
+function syncMmConnectivity() {
+  stopMmConnectivity()
+  if (document.hidden || !mmEntryUnlocked.value) return
+  void probeMmConnectivity()
+  mmConnectivityTimer = setInterval(probeMmConnectivity, 2000)
+}
+
 // ─────────────────────────── Mihomo ───────────────────────────
 
 interface MmFileInfo { name: string; desc: string; exists: boolean; size: number; mod_time: string }
@@ -7319,7 +7378,10 @@ watch(systemToolsActiveTab, (tab) => {
   if (tab === 'cell' && !cellLookup.dataLoaded && !cellLookup.loading) loadCellLookupData();
 });
 
+watch(mmEntryUnlocked, syncMmConnectivity);
+
 onMounted(() => {
+  document.addEventListener('visibilitychange', syncMmConnectivity);
   initMmEntryState();
   loadSmsForwardStatus();
   fetchAllData();
@@ -7336,6 +7398,8 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  document.removeEventListener('visibilitychange', syncMmConnectivity);
+  stopMmConnectivity();
   stopAutoRefresh();
   stopMmAllPolls();
   stopLocalSpeedTest();
@@ -7358,6 +7422,20 @@ onUnmounted(() => {
 </script>
 
 <style scoped>
+.mm-action-button { position: relative; }
+.mm-connectivity-dot {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #94a3b8;
+  box-shadow: 0 0 0 2px rgba(15, 23, 42, 0.65);
+}
+.mm-connectivity-dot.online { background: #22c55e; }
+.mm-connectivity-dot.offline { background: #ef4444; }
+
 /* 基础样式 */
 .page {
   color: white;

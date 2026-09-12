@@ -855,6 +855,9 @@ func main() {
 	initApplication()
 	logger.Init(filepath.Join(config.WorkDir, "webssh.log"))
 
+	// 启动设备状态信息写入器（CPU/内存/温度/QCI → /tmp/devinfo）
+	service.InitDevInfoWriter()
+
 	gin.SetMode(gin.ReleaseMode)
 	var engine = gin.Default()
 	engine.MaxMultipartMemory = 8 << 20
@@ -1055,6 +1058,7 @@ func main() {
 		// 开机自启
 		auth.GET("/api/mihomo/autostart", service.MihomoGetAutostartHandler)
 		auth.POST("/api/mihomo/autostart", service.MihomoSetAutostartHandler)
+		auth.GET("/api/mihomo/connectivity", service.MihomoConnectivityHandler)
 		// frpc
 		auth.GET("/api/frpc/status", service.FrpcStatusHandler)
 		auth.POST("/api/frpc/control", service.FrpcControlHandler)

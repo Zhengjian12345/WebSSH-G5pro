@@ -857,6 +857,8 @@ func main() {
 
 	// 启动设备状态信息写入器（CPU/内存/温度/QCI → /tmp/devinfo）
 	service.InitDevInfoWriter()
+	// 启动独立于设备自带统计的每日上下行流量记录
+	service.InitTrafficDailyRecorder()
 
 	gin.SetMode(gin.ReleaseMode)
 	var engine = gin.Default()
@@ -923,6 +925,8 @@ func main() {
 		auth.PUT("/api/system/hosts", service.HostsSaveHandler)
 		auth.POST("/api/system/hosts/restore", service.HostsRestoreHandler)
 		auth.POST("/api/system/hosts/reload-dns", service.HostsReloadDnsmasqHandler)
+		// 独立每日流量记录
+		auth.GET("/api/system/traffic/daily", service.TrafficDailyHandler)
 	}
 
 	{ // 小区基站查询

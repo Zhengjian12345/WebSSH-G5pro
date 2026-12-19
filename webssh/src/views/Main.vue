@@ -986,6 +986,51 @@
               </div>
             </div>
           </div>
+
+          <!-- 每日流量记录（程序独立统计，与设备自带流量统计互不影响） -->
+          <div class="traffic-daily">
+            <div class="traffic-daily-header">
+              <span class="traffic-daily-title">每日流量记录</span>
+              <span class="traffic-daily-sub">
+                {{ trafficDaily.interface ? `独立统计 · ${trafficDaily.interface}` : '独立统计 · 等待采样' }}
+              </span>
+            </div>
+            <div class="traffic-daily-summary">
+              <div class="traffic-daily-summary-item">
+                <span>今日上传</span>
+                <b class="upload">{{ formatTrafficBytes(trafficDaily.today.tx) }}</b>
+              </div>
+              <div class="traffic-daily-summary-item">
+                <span>今日下载</span>
+                <b class="download">{{ formatTrafficBytes(trafficDaily.today.rx) }}</b>
+              </div>
+              <div class="traffic-daily-summary-item">
+                <span>今日合计</span>
+                <b>{{ formatTrafficBytes(trafficDaily.today.tx + trafficDaily.today.rx) }}</b>
+              </div>
+            </div>
+            <div class="traffic-daily-table">
+              <div class="traffic-daily-row traffic-daily-row-head">
+                <span>日期</span>
+                <span>上传</span>
+                <span>下载</span>
+                <span>合计</span>
+              </div>
+              <div
+                v-for="row in trafficDailyRows"
+                :key="row.date"
+                class="traffic-daily-row"
+              >
+                <span>{{ row.date }}</span>
+                <span class="upload">{{ formatTrafficBytes(row.tx) }}</span>
+                <span class="download">{{ formatTrafficBytes(row.rx) }}</span>
+                <span>{{ formatTrafficBytes(row.tx + row.rx) }}</span>
+              </div>
+              <div v-if="trafficDailyRows.length === 0" class="traffic-daily-empty">
+                暂无记录，采样开始后将按天累计
+              </div>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -2420,6 +2465,19 @@ interface TrafficData {
   month_rx_bytes: number;
 }
 
+interface TrafficDailyRecord {
+  date: string;
+  rx: number;
+  tx: number;
+}
+
+interface TrafficDailyData {
+  interface: string;
+  updated_at: number;
+  today: TrafficDailyRecord;
+  days: TrafficDailyRecord[];
+}
+
 interface SystemInfo {
   localtime: number;
   uptime: number;
@@ -2647,6 +2705,13 @@ const lanData = ref<NetworkInterface>({} as NetworkInterface);
 const wanData = ref<NetworkInterface>({} as NetworkInterface);
 const wan6Data = ref<NetworkInterface>({} as NetworkInterface);
 const trafficData = ref<TrafficData>({} as TrafficData);
+const trafficDaily = ref<TrafficDailyData>({
+  interface: '',
+  updated_at: 0,
+  today: { date: '', rx: 0, tx: 0 },
+  days: [],
+});
+const trafficDailyRows = computed(() => [...trafficDaily.value.days].reverse());
 const deviceInfo = ref<DeviceInfo>({} as DeviceInfo);
 const cpuTemp = ref<CpuTemp>({} as CpuTemp);
 const simInfo = ref<SimInfo>({} as SimInfo);
@@ -5330,6 +5395,46 @@ function stopAutoRefresh() {
   }
 }
 
+// 每日流量记录：由后端独立采样累计，前端每分钟拉取一次
+let trafficDailyTimer: ReturnType<typeof setInterval> | null = null;
+
+function formatTrafficBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return '0 B';
+  return formatBytes(bytes);
+}
+
+async function loadTrafficDaily() {
+  try {
+    const res = await axios.get('/api/system/traffic/daily', {
+      params: { days: 30 },
+    });
+    if (res.data?.code === 0 && res.data.data) {
+      const payload = res.data.data as TrafficDailyData;
+      trafficDaily.value = {
+        interface: payload.interface || '',
+        updated_at: payload.updated_at || 0,
+        today: payload.today ?? { date: '', rx: 0, tx: 0 },
+        days: payload.days ?? [],
+      };
+    }
+  } catch (e) {
+    console.error('每日流量记录获取失败:', e);
+  }
+}
+
+function startTrafficDailyRefresh() {
+  stopTrafficDailyRefresh();
+  void loadTrafficDaily();
+  trafficDailyTimer = window.setInterval(loadTrafficDaily, 60000);
+}
+
+function stopTrafficDailyRefresh() {
+  if (trafficDailyTimer) {
+    clearInterval(trafficDailyTimer);
+    trafficDailyTimer = null;
+  }
+}
+
 function handleOpenAdbClick() {
   if (usbStatus?.value.connect != 1) {
     ElMessage.warning('请连接数据线后再试')
@@ -7386,6 +7491,7 @@ onMounted(() => {
   loadSmsForwardStatus();
   fetchAllData();
   loadDeviceSettings();
+  startTrafficDailyRefresh();
   if (autoRefresh.value) {
     startAutoRefresh();
   }
@@ -7401,6 +7507,7 @@ onUnmounted(() => {
   document.removeEventListener('visibilitychange', syncMmConnectivity);
   stopMmConnectivity();
   stopAutoRefresh();
+  stopTrafficDailyRefresh();
   stopMmAllPolls();
   stopLocalSpeedTest();
   stopDeviceRfRefresh();
@@ -8682,6 +8789,123 @@ onUnmounted(() => {
 
 .traffic-value.download {
   color: #68d391;
+}
+
+/* 每日流量记录（独立统计） */
+.traffic-daily {
+  margin-top: 18px;
+  padding-top: 16px;
+  border-top: 1px solid rgba(255, 255, 255, 0.15);
+}
+
+.traffic-daily-header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.traffic-daily-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.9);
+}
+
+.traffic-daily-sub {
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.55);
+}
+
+.traffic-daily-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px 24px;
+  margin-bottom: 12px;
+  font-size: 13px;
+  color: rgba(255, 255, 255, 0.7);
+}
+
+.traffic-daily-summary-item {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.traffic-daily-summary-item b {
+  font-size: 15px;
+  color: rgba(255, 255, 255, 0.95);
+}
+
+.traffic-daily-summary-item b.upload {
+  color: #fc8181;
+}
+
+.traffic-daily-summary-item b.download {
+  color: #68d391;
+}
+
+.traffic-daily-table {
+  max-height: 260px;
+  overflow-y: auto;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.traffic-daily-row {
+  display: grid;
+  grid-template-columns: 1.4fr 1fr 1fr 1fr;
+  gap: 8px;
+  padding: 8px 12px;
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.85);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.traffic-daily-row:last-child {
+  border-bottom: none;
+}
+
+.traffic-daily-row span {
+  text-align: right;
+}
+
+.traffic-daily-row span:first-child {
+  text-align: left;
+}
+
+.traffic-daily-row-head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.6);
+  background: rgba(15, 23, 42, 0.92);
+  backdrop-filter: blur(4px);
+}
+
+.traffic-daily-row .upload {
+  color: #fc8181;
+}
+
+.traffic-daily-row .download {
+  color: #68d391;
+}
+
+.traffic-daily-empty {
+  padding: 14px 12px;
+  font-size: 12px;
+  text-align: center;
+  color: rgba(255, 255, 255, 0.45);
+}
+
+@media (max-width: 560px) {
+  .traffic-daily-row {
+    grid-template-columns: 1.3fr 1fr 1fr 1fr;
+    padding: 7px 8px;
+    font-size: 11px;
+  }
 }
 
 /* 响应式设计 */
